@@ -62,7 +62,7 @@ Duplicate EAGLE-I observations matched to overlapping NOAA events are removed be
 
 County exposure for all nine hazards is converted to percentile ranks ranging from 0 to 1.
 
-The composite multi-hazard exposure score is calculated as the mean percentile rank across hazards available for each county.
+The primary comparison uses counties with observations for all nine hazards. A sensitivity analysis includes counties with at least seven by default.
 
 Missing hazard values remain unavailable rather than being assigned zero, and the number of hazards contributing to each county score is retained as `hazard_count`.
 
@@ -70,9 +70,9 @@ Validation methods:
 
 - Spearman rank correlation
 - Top-5% hotspot overlap
-- Geographically Weighted Regression (GWR)
+- Spatial residual checks and optional geographically weighted regression (GWR)
 
-The GWR analysis evaluates spatial variation in the relationship between the composite multi-hazard exposure score and log-transformed outage frequency.
+Use `--run-gwr` for the exploratory regression when there are enough counties with complete observations.
 
 ## Repository Structure
 
@@ -126,10 +126,4 @@ python scripts/stage2_validation.py
 python scripts/stage3_validation.py
 ```
 
-For Stages 1 and 2, change the `hazard_name` variable near the top of the script to select the hazard being evaluated.
-
-### Execution Note
-
-For reproducibility, the validation scripts should be run as standard Python files from the terminal rather than through the VS Code debugger.
-
-Stage 3 in particular uses GWR bandwidth selection and parallel processing, which may encounter issues when executed through the debugger.
+For Stages 1 and 2, use `--hazard` to select a hazard. Each stage writes its estimates and a run manifest to `results/generated/`. The older tables and figures used a different treatment of missing observations. [Notes on the earlier results](results/tables/README.md)

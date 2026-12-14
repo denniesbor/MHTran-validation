@@ -6,3 +6,4 @@ scikit-learn
 mgwr
 joblib
 pyarrow
+pytest

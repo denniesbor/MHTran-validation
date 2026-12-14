@@ -1,279 +1,361 @@
-"""
-Stage 1: Individual Hazard Exposure Validation
+# scripts/stage1_validation.py
+# Role: run individual-hazard validation against quality-controlled EAGLE-I
+# Author: Dennies Bor
+# Description: evaluates declared MHTran exposure predictors against explicit
+#              positive-snapshot outcomes with reproducible statistical output.
 
-Compares county-level MHTran hazard exposure with EAGLE-I outage
-frequency and severity using:
-1. Spearman rank correlation
-2. Top-5% hotspot overlap
+from __future__ import annotations
 
-County exposure is represented by the maximum valid substation
-exposure value within each county.
-"""
+import argparse
+from datetime import datetime
+from datetime import timezone
+from pathlib import Path
 
 import pandas as pd
-import geopandas as gpd
-from pathlib import Path
-from scipy.stats import spearmanr
 
-DATA_DIR = Path("Data")
-MODEL_DIR = DATA_DIR / "model_output" / "data" / "hotspots"
-EAGLE_DIR = DATA_DIR / "eaglei_outages"
+from validation_contract import CONTRACT_FILENAME
+from validation_contract import load_validation_hazards
+from validation_contract import validation_artifact_path
+from validation_core import EXPOSURE_SUMMARY_ROLES
+from validation_core import NUMERIC_TIE_ATOL
+from validation_core import NUMERIC_TIE_RTOL
+from validation_core import OFFICIAL_QUALITY_YEARS
+from validation_core import aggregate_quality_controlled_outcomes
+from validation_core import association_statistics
+from validation_core import atomic_write_csv
+from validation_core import atomic_write_json
+from validation_core import attach_quality_controls
+from validation_core import benjamini_hochberg
+from validation_core import hotspot_comparison
+from validation_core import load_coverage_history
+from validation_core import load_dqi
+from validation_core import load_modeled_customers
+from validation_core import repository_source_state
+from validation_core import run_manifest
+from validation_core import select_eaglei_files
+from validation_core import summarize_eaglei_files
+from validation_geography import contract_identity
+from validation_geography import county_exposure
+from validation_geography import load_counties
 
-COUNTY_URL = (
-    "https://www2.census.gov/geo/tiger/GENZ2022/shp/"
-    "cb_2022_us_county_500k.zip"
+PRIMARY_OUTCOMES = (
+    "positive_outage_observation_count",
+    "customer_outage_sample_sum",
+    "positive_observations_per_1000_covered_customer_years",
+    "recorded_customer_outage_hours_per_covered_customer_year",
 )
-
-# ============================================================
-# 1. Configuration
-# ============================================================
-
-# Select hazard to validate
-hazard_name = "flood"
-
-HAZARDS = {
-    "flood":      {"file": "subs_flood.parquet",      "metric": "flood_depth_m"},
-    "fzg":        {"file": "subs_fzg.parquet",        "metric": "R_50RP"},
-    "hail":       {"file": "subs_hail.parquet",       "metric": "hail_rate"},
-    "landslide":  {"file": "subs_landslide.parquet",  "metric": "ls_susc"},
-    "lightning":  {"file": "subs_lightning.parquet",  "metric": "ltng_rate"},
-    "seismic":    {"file": "subs_seismic.parquet",    "metric": "pga_475"},
-    "tornado":    {"file": "subs_tornado.parquet",    "metric": "annual_hit_rate"},
-    "wildfire":   {"file": "subs_wildfire.parquet",   "metric": "whp_cnt"},
-    "wind":       {"file": "subs_wind.parquet",       "metric": "pe_5pct_maxwind"},
-}
-
-if hazard_name not in HAZARDS:
-    raise ValueError(
-        f"Invalid hazard '{hazard_name}'. "
-        f"Choose from: {list(HAZARDS.keys())}"
-    )
-
-hazard_file = HAZARDS[hazard_name]["file"]
-hazard_metric = HAZARDS[hazard_name]["metric"]
-
-# ============================================================
-# 2. Load and aggregate MHTran exposure
-# ============================================================
-
-#reads the parquet file for that specific subs hazard
-hazard_path = MODEL_DIR / hazard_file
-
-if not hazard_path.exists():
-    raise FileNotFoundError(f"Hazard file not found: {hazard_path}")
-
-subs = pd.read_parquet(hazard_path)
-
-# Load county boundaries
-counties = gpd.read_file(COUNTY_URL)[["GEOID", "geometry"]]
-
-counties["GEOID"] = counties["GEOID"].astype(str).str.zfill(5)
-
-# Convert substations to GeoDataFrame using coordinates
-gdf = gpd.GeoDataFrame(
-    subs,
-    geometry=gpd.points_from_xy(
-        subs["lon"],
-        subs["lat"]
+OUTCOME_ROLES = {
+    "positive_outage_observation_count": "primary_observation_metric",
+    "customer_outage_sample_sum": "secondary_sample_burden_metric",
+    "positive_observations_per_1000_covered_customer_years": (
+        "coverage_customer_normalization_sensitivity"
     ),
-    crs="EPSG:4326"
-)
+    "recorded_customer_outage_hours_per_covered_customer_year": (
+        "coverage_customer_normalization_sensitivity"
+    ),
+}
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-# Match coordinate CRS
-counties = counties.to_crs(gdf.crs)
 
-gdf = gdf.drop(columns=["GEOID"], errors="ignore")
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Validate individual MHTran hazard exposures against "
+            "quality-controlled EAGLE-I positive outage observations."
+        )
+    )
+    parser.add_argument("--data-dir", type=Path, default=Path("Data"))
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=Path("Data/model_output/data/hotspots"),
+    )
+    parser.add_argument(
+        "--county-file",
+        type=Path,
+        default=Path(
+            "Data/county_boundaries/cb_2018_us_county_500k.zip"
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("results/generated/stage1"),
+    )
+    parser.add_argument("--start-year", type=int, default=2018)
+    parser.add_argument("--end-year", type=int, default=2022)
+    parser.add_argument(
+        "--hazard",
+        action="append",
+        help="Validation hazard ID. Repeat as needed. Default is every hazard.",
+    )
+    parser.add_argument(
+        "--min-state-coverage",
+        type=float,
+        default=0.80,
+        help=(
+            "Minimum coverage_history min_pct_covered. "
+            "Approved default is 0.80."
+        ),
+    )
+    parser.add_argument(
+        "--min-dqi",
+        type=float,
+        default=70.0,
+        help="Minimum FEMA-region DQI. Approved default is 70.",
+    )
+    parser.add_argument("--permutations", type=int, default=999)
+    parser.add_argument("--seed", type=int, default=20240801)
+    parser.add_argument("--chunk-size", type=int, default=500_000)
+    parser.add_argument("--hotspot-fraction", type=float, default=0.05)
+    return parser.parse_args()
 
-# Assign each substation a county GEOID
-gdf = gpd.sjoin(
-    gdf,
-    counties,
-    how="inner",
-    predicate="intersects"
-).drop(columns=["index_right"], errors="ignore")
 
-gdf[hazard_metric] = pd.to_numeric(
-    gdf[hazard_metric],
-    errors="coerce"
-)
+def validate_year_support(start_year: int, end_year: int) -> list[int]:
+    years = list(range(start_year, end_year + 1))
+    unsupported = sorted(set(years) - OFFICIAL_QUALITY_YEARS)
+    if unsupported:
+        raise ValueError(
+            "quality-controlled validation is limited to official "
+            f"EAGLE-I coverage and DQI years 2018-2022, got {unsupported}"
+        )
+    return years
 
-gdf = gdf.dropna(subset=[hazard_metric])
 
-# Aggregate hazard exposure by county
-county_exposure = (
-    gdf.groupby("GEOID")[hazard_metric]
-    .max()
-    .reset_index()
-    .rename(columns={hazard_metric: "hazard_exposure"})
-)
+def evaluate(
+    exposure: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    permutations: int,
+    seed: int,
+    hotspot_fraction: float,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    hazard_name = str(exposure["hazard"].iloc[0])
+    validation = exposure.merge(
+        outcomes,
+        on="GEOID",
+        how="inner",
+        validate="one_to_one",
+    )
+    validation["STATEFP"] = validation["GEOID"].str[:2]
+    correlations = []
+    hotspots = []
+    for exposure_column, exposure_role in EXPOSURE_SUMMARY_ROLES.items():
+        for outcome_column in PRIMARY_OUTCOMES:
+            statistics = association_statistics(
+                validation,
+                exposure_column,
+                outcome_column,
+                "STATEFP",
+                permutations=permutations,
+                seed=seed,
+            )
+            correlations.append(
+                {
+                    "hazard": hazard_name,
+                    "exposure_summary": exposure_column,
+                    "exposure_role": exposure_role,
+                    "outcome": outcome_column,
+                    "outcome_role": OUTCOME_ROLES[outcome_column],
+                    **statistics,
+                }
+            )
+            hotspots.append(
+                {
+                    "hazard": hazard_name,
+                    "exposure_summary": exposure_column,
+                    "exposure_role": exposure_role,
+                    "outcome": outcome_column,
+                    "outcome_role": OUTCOME_ROLES[outcome_column],
+                    "hotspot_fraction": hotspot_fraction,
+                    **hotspot_comparison(
+                        validation,
+                        exposure_column,
+                        outcome_column,
+                        fraction=hotspot_fraction,
+                    ),
+                }
+            )
+    return correlations, hotspots
 
-# County-level modeled exposure used for validation
-validation_model = county_exposure
 
-files = sorted(EAGLE_DIR.glob("eaglei_outages_*.csv"))
+def main() -> None:
+    arguments = parse_arguments()
+    started_at = datetime.now(timezone.utc)
+    years = validate_year_support(
+        arguments.start_year,
+        arguments.end_year,
+    )
+    eagle_dir = arguments.data_dir / "eaglei_outages"
+    coverage_path = eagle_dir / "coverage_history.csv"
+    dqi_path = eagle_dir / "DQI.csv"
+    customers_path = eagle_dir / "MCC.csv"
+    supplemental_paths = [coverage_path, dqi_path, customers_path]
+    missing_supplements = [
+        path for path in supplemental_paths if not path.is_file()
+    ]
+    if missing_supplements:
+        raise FileNotFoundError(
+            f"EAGLE-I supplementary files missing: {missing_supplements}"
+        )
 
-if not files:
-    raise FileNotFoundError(
-        f"No EAGLE-I files found in {EAGLE_DIR}"
+    hazards = load_validation_hazards(arguments.model_dir)
+    selected_hazards = arguments.hazard or list(hazards)
+    unknown = sorted(set(selected_hazards) - set(hazards))
+    if unknown:
+        raise ValueError(f"unknown validation hazards: {unknown}")
+
+    eagle_files = select_eaglei_files(
+        eagle_dir,
+        arguments.start_year,
+        arguments.end_year,
+    )
+    raw_outcomes = summarize_eaglei_files(
+        eagle_files,
+        chunksize=arguments.chunk_size,
+    )
+    controlled = attach_quality_controls(
+        raw_outcomes,
+        load_coverage_history(coverage_path),
+        load_dqi(dqi_path),
+        load_modeled_customers(customers_path),
+        min_state_coverage=arguments.min_state_coverage,
+        min_dqi=arguments.min_dqi,
+    )
+    outcomes = aggregate_quality_controlled_outcomes(
+        controlled,
+        required_years=years,
+    )
+    if outcomes.empty:
+        raise ValueError(
+            "no counties meet the declared coverage, DQI, and year support"
+        )
+
+    counties = load_counties(arguments.county_file)
+    exposure_tables = [
+        county_exposure(
+            counties,
+            arguments.model_dir,
+            hazard_name,
+            hazards[hazard_name],
+        )
+        for hazard_name in selected_hazards
+    ]
+    exposure_output = pd.concat(exposure_tables, ignore_index=True)
+
+    correlation_rows = []
+    hotspot_rows = []
+    for exposure in exposure_tables:
+        correlations, hotspots = evaluate(
+            exposure,
+            outcomes,
+            permutations=arguments.permutations,
+            seed=arguments.seed,
+            hotspot_fraction=arguments.hotspot_fraction,
+        )
+        correlation_rows.extend(correlations)
+        hotspot_rows.extend(hotspots)
+    correlations = pd.DataFrame(correlation_rows)
+    correlations["ordinary_p_value_bh"] = benjamini_hochberg(
+        correlations["ordinary_p_value"]
+    )
+    correlations[
+        "state_blocked_permutation_p_value_bh"
+    ] = benjamini_hochberg(
+        correlations["state_blocked_permutation_p_value"]
+    )
+    hotspots = pd.DataFrame(hotspot_rows)
+    hotspots["hypergeometric_p_value_bh"] = benjamini_hochberg(
+        hotspots["hypergeometric_p_value"]
     )
 
-# ============================================================
-# 3. Calculate EAGLE-I outage frequency
-# ============================================================
+    arguments.output_dir.mkdir(parents=True, exist_ok=True)
+    outcomes_path = arguments.output_dir / "county_outcomes.csv"
+    exposure_path = arguments.output_dir / "county_exposure.csv"
+    correlations_path = arguments.output_dir / "correlations.csv"
+    hotspots_path = arguments.output_dir / "hotspots.csv"
+    manifest_path = arguments.output_dir / "run_manifest.json"
+    outputs = [
+        outcomes_path,
+        exposure_path,
+        correlations_path,
+        hotspots_path,
+    ]
+    atomic_write_csv(outcomes, outcomes_path)
+    atomic_write_csv(exposure_output, exposure_path)
+    atomic_write_csv(correlations, correlations_path)
+    atomic_write_csv(hotspots, hotspots_path)
 
-eagle_list_freq = []
-
-for file in files:
-    year = int(file.stem.split("_")[-1])
-    col = "sum" if year <= 2023 else "customers_out"
-
-    df = pd.read_csv(
-        file,
-        usecols=["fips_code", col],
-        dtype={"fips_code": "string"}
+    artifact_paths = [
+        validation_artifact_path(arguments.model_dir, hazards[name])
+        for name in selected_hazards
+    ]
+    configuration = {
+        "start_year": arguments.start_year,
+        "end_year": arguments.end_year,
+        "hazards": selected_hazards,
+        "min_state_coverage": arguments.min_state_coverage,
+        "min_dqi": arguments.min_dqi,
+        "interval_minutes": 15,
+        "permutations": arguments.permutations,
+        "seed": arguments.seed,
+        "hotspot_fraction": arguments.hotspot_fraction,
+        "numeric_tie_absolute_tolerance": NUMERIC_TIE_ATOL,
+        "numeric_tie_relative_tolerance": NUMERIC_TIE_RTOL,
+        "exposure_summary_roles": dict(EXPOSURE_SUMMARY_ROLES),
+        "missing_eaglei_row_rule": "unavailable_not_zero",
+        "primary_county_year_rule": "all_declared_years_quality_eligible",
+        "modeled_customer_denominator": "MCC_2022_static_sensitivity",
+        "missing_modeled_customer_rule": (
+            "retain_primary_set_normalized_sensitivities_missing"
+        ),
+    }
+    coverage_summary = {
+        "positive_county_year_rows": int(len(raw_outcomes)),
+        "quality_eligible_county_year_rows": int(
+            controlled["quality_eligible"].sum()
+        ),
+        "customer_normalization_eligible_county_year_rows": int(
+            controlled["customer_normalization_eligible"].sum()
+        ),
+        "complete_primary_counties": int(len(outcomes)),
+    }
+    exclusions = {
+        "quality_unavailable_or_ineligible_county_year_rows": int(
+            (~controlled["quality_eligible"]).sum()
+        ),
+        "quality_eligible_rows_without_customer_denominator": int(
+            (
+                controlled["quality_eligible"]
+                & ~controlled["customer_normalization_eligible"]
+            ).sum()
+        ),
+        "counties_without_complete_primary_year_support": int(
+            controlled["GEOID"].nunique() - len(outcomes)
+        ),
+    }
+    manifest = run_manifest(
+        stage="stage1_individual_hazard",
+        configuration=configuration,
+        inputs=[
+            arguments.model_dir / CONTRACT_FILENAME,
+            arguments.county_file,
+            *eagle_files,
+            *supplemental_paths,
+            *artifact_paths,
+        ],
+        outputs=outputs,
+        contract_identity=contract_identity(arguments.model_dir),
+        consumer_state=repository_source_state(
+            PROJECT_ROOT,
+            "MHTran-validation",
+        ),
+        started_at=started_at,
+        coverage_summary=coverage_summary,
+        exclusions=exclusions,
     )
+    atomic_write_json(manifest, manifest_path)
+    print(f"Stage 1 results written to {arguments.output_dir}")
 
-    df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df[df[col] > 0]
 
-    eagle_list_freq.append(df)
-
-eagle_freq = pd.concat(eagle_list_freq, ignore_index=True)
-eagle_freq["GEOID"] = eagle_freq["fips_code"].str.zfill(5)
-
-outage_county_freq = (
-    eagle_freq.groupby("GEOID")
-    .size()
-    .reset_index(name="outage_frequency")
-)
-
-final_freq = validation_model.merge(
-    outage_county_freq,
-    on="GEOID",
-    how="left"
-)
-
-final_freq["outage_frequency"] = final_freq["outage_frequency"].fillna(0)
-
-# ============================================================
-# 4. Calculate EAGLE-I outage severity
-# ============================================================
-
-eagle_list_sev = []
-
-for file in files:
-    year = int(file.stem.split("_")[-1])
-    col = "sum" if year <= 2023 else "customers_out"
-
-    df = pd.read_csv(
-        file,
-        usecols=["fips_code", col],
-        dtype={"fips_code": "string"}
-    ).rename(columns={col: "outage_severity"})
-
-    eagle_list_sev.append(df)
-
-eagle_sev = pd.concat(eagle_list_sev, ignore_index=True)
-
-eagle_sev["GEOID"] = eagle_sev["fips_code"].str.zfill(5)
-eagle_sev["outage_severity"] = pd.to_numeric(
-    eagle_sev["outage_severity"],
-    errors="coerce"
-).fillna(0)
-
-outage_county_sev = (
-    eagle_sev.groupby("GEOID", as_index=False)["outage_severity"]
-    .sum()
-)
-
-final_sev = validation_model.merge(
-    outage_county_sev,
-    on="GEOID",
-    how="left"
-)
-
-final_sev["outage_severity"] = final_sev["outage_severity"].fillna(0)
-
-# ============================================================
-# 5. Spearman rank correlation
-# ============================================================
-
-rho_freq, p_freq = spearmanr(
-    final_freq["hazard_exposure"],
-    final_freq["outage_frequency"]
-)
-
-rho_sev, p_sev = spearmanr(
-    final_sev["hazard_exposure"],
-    final_sev["outage_severity"]
-)
-
-print("\nSPEARMAN CORRELATION RESULTS")
-print(
-    f"Frequency: rho = {rho_freq:.3f}, "
-    f"p = {p_freq:.3e}"
-)
-print(
-    f"Severity:  rho = {rho_sev:.3f}, "
-    f"p = {p_sev:.3e}"
-)
-
-# ============================================================
-# 6. Top-5% hotspot overlap
-# ============================================================
-
-n_hot_freq = max(1, round(len(final_freq) * 0.05))
-n_hot_sev = max(1, round(len(final_sev) * 0.05))
-
-model_hot_freq = set(
-    final_freq.sort_values(
-        ["hazard_exposure", "GEOID"],
-        ascending=[False, True]
-    )
-    .head(n_hot_freq)["GEOID"]
-)
-
-model_hot_sev = set(
-    final_sev.sort_values(
-        ["hazard_exposure", "GEOID"],
-        ascending=[False, True]
-    )
-    .head(n_hot_sev)["GEOID"]
-)
-
-real_hot_freq = set(
-    final_freq.sort_values(
-        ["outage_frequency", "GEOID"],
-        ascending=[False, True]
-    )
-    .head(n_hot_freq)["GEOID"]
-)
-
-real_hot_sev = set(
-    final_sev.sort_values(
-        ["outage_severity", "GEOID"],
-        ascending=[False, True]
-    )
-    .head(n_hot_sev)["GEOID"]
-)
-
-overlap_freq = model_hot_freq & real_hot_freq
-overlap_sev = model_hot_sev & real_hot_sev
-
-print()
-
-print("\nFREQUENCY HOTSPOT RESULTS")
-print("Counties in each hotspot set:", n_hot_freq)
-print("Overlap counties:", len(overlap_freq))
-print(
-    f"Percentage hotspot overlap: "
-    f"{100 * len(overlap_freq) / n_hot_freq:.1f}%"
-)
-
-print("\nSEVERITY HOTSPOT RESULTS")
-print("Counties in each hotspot set:", n_hot_sev)
-print("Overlap counties:", len(overlap_sev))
-print(
-    f"Percentage hotspot overlap: "
-    f"{100 * len(overlap_sev) / n_hot_sev:.1f}%"
-)
+if __name__ == "__main__":
+    main()

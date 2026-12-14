@@ -1,547 +1,609 @@
-"""
-Stage 3: Integrated Multi-Hazard Validation
+# scripts/stage3_validation.py
+# Role: run integrated multi-hazard validation
+# Author: Dennies Bor
+# Description: builds complete-support composites, labels lower-support
+#              sensitivities, tests spatial residuals, and keeps GWR exploratory.
 
-Constructs a county-level composite MHTran multi-hazard exposure
-score and compares it with overall EAGLE-I outage frequency.
+from __future__ import annotations
 
-Validation is performed using:
-1. Spearman rank correlation
-2. Top-5% hotspot overlap
-3. Geographically Weighted Regression (GWR)
-
-For each hazard:
-- Substation exposure is aggregated to the county level using
-  the maximum valid exposure value.
-- County exposure is converted to a percentile rank from 0 to 1.
-
-The composite multi-hazard score is calculated as the mean
-percentile rank across hazards available for each county.
-Missing hazard values remain unavailable rather than being
-assigned zero, and hazard_count records the number of hazards
-contributing to each county's score.
-
-GWR evaluates spatial variation in the relationship between
-the composite exposure score and log-transformed outage frequency.
-"""
+import argparse
+from datetime import datetime
+from datetime import timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import geopandas as gpd
 
-from pathlib import Path
-from functools import reduce
-from scipy.stats import spearmanr
-from sklearn.preprocessing import StandardScaler
-from mgwr.sel_bw import Sel_BW
-from mgwr.gwr import GWR
-from joblib import parallel_config
+from validation_contract import CONTRACT_FILENAME
+from validation_contract import load_validation_hazards
+from validation_contract import validation_artifact_path
+from validation_core import EXPOSURE_SUMMARY_ROLES
+from validation_core import NUMERIC_TIE_ATOL
+from validation_core import NUMERIC_TIE_RTOL
+from validation_core import OFFICIAL_QUALITY_YEARS
+from validation_core import aggregate_quality_controlled_outcomes
+from validation_core import association_statistics
+from validation_core import atomic_write_csv
+from validation_core import atomic_write_json
+from validation_core import attach_quality_controls
+from validation_core import benjamini_hochberg
+from validation_core import build_composite_exposure
+from validation_core import hotspot_comparison
+from validation_core import load_coverage_history
+from validation_core import load_dqi
+from validation_core import load_modeled_customers
+from validation_core import morans_i
+from validation_core import repository_source_state
+from validation_core import run_manifest
+from validation_core import select_eaglei_files
+from validation_core import summarize_eaglei_files
+from validation_geography import contract_identity
+from validation_geography import county_exposure
+from validation_geography import load_counties
 
-
-# ============================================================
-# 1. Configuration
-# ============================================================
-
-DATA_DIR = Path("Data")
-MODEL_DIR = DATA_DIR / "model_output" / "data" / "hotspots"
-EAGLE_DIR = DATA_DIR / "eaglei_outages"
-
-COUNTY_URL = (
-    "https://www2.census.gov/geo/tiger/GENZ2022/shp/"
-    "cb_2022_us_county_500k.zip"
+PRIMARY_OUTCOMES = (
+    "positive_outage_observation_count",
+    "customer_outage_sample_sum",
+    "positive_observations_per_1000_covered_customer_years",
+    "recorded_customer_outage_hours_per_covered_customer_year",
 )
-
-# Define the nine MHTran hazards and their exposure metrics
-HAZARDS = {
-    "flood": "flood_depth_m",
-    "fzg": "R_50RP",
-    "hail": "hail_rate",
-    "landslide": "ls_susc",
-    "lightning": "ltng_rate",
-    "seismic": "pga_475",
-    "tornado": "annual_hit_rate",
-    "wildfire": "whp_cnt",
-    "wind": "pe_5pct_maxwind",
-}
-
-
-# ============================================================
-# 2. Load U.S. county boundaries
-# ============================================================
-
-counties = gpd.read_file(
-    COUNTY_URL
-)[["GEOID", "geometry"]]
-
-# Standardize county GEOIDs to five digits
-counties["GEOID"] = (
-    counties["GEOID"]
-    .astype(str)
-    .str.zfill(5)
-)
-
-
-# ============================================================
-# 3. Create county-level exposure for each hazard
-# ============================================================
-
-def create_county_exposure(
-    hazard_name,
-    exposure_metric,
-):
-    """
-    Load one MHTran hazard layer, assign substations to counties,
-    and calculate the maximum valid exposure value per county.
-    """
-
-    hazard_path = (
-        MODEL_DIR
-        / f"subs_{hazard_name}.parquet"
-    )
-
-    if not hazard_path.exists():
-        raise FileNotFoundError(
-            f"Hazard file not found: {hazard_path}"
-        )
-
-    subs = pd.read_parquet(
-        hazard_path
-    )
-
-    # Convert substation coordinates to geographic points
-    gdf = gpd.GeoDataFrame(
-        subs,
-        geometry=gpd.points_from_xy(
-            subs["lon"],
-            subs["lat"],
-        ),
-        crs="EPSG:4326",
-    )
-
-    # Match the county CRS
-    gdf = gdf.to_crs(
-        counties.crs
-    )
-
-    # Remove any pre-existing GEOID so county IDs are
-    # assigned consistently from substation coordinates
-    gdf = gdf.drop(
-        columns=["GEOID"],
-        errors="ignore",
-    )
-
-    # Spatially assign each substation to a county
-    gdf = gpd.sjoin(
-        gdf,
-        counties,
-        how="inner",
-        predicate="intersects",
-    ).drop(
-        columns=["index_right"],
-        errors="ignore",
-    )
-
-    gdf["GEOID"] = (
-        gdf["GEOID"]
-        .astype(str)
-        .str.zfill(5)
-    )
-
-    # Convert the selected exposure metric to numeric
-    gdf[exposure_metric] = pd.to_numeric(
-        gdf[exposure_metric],
-        errors="coerce",
-    )
-
-    # Remove substations without valid exposure
-    gdf = gdf.dropna(
-        subset=[exposure_metric]
-    )
-
-    # Use maximum valid substation exposure as county exposure
-    county_exposure = (
-        gdf
-        .groupby("GEOID")[exposure_metric]
-        .max()
-        .reset_index()
-        .rename(
-            columns={
-                exposure_metric:
-                f"{hazard_name}_exposure"
-            }
-        )
-    )
-
-    return county_exposure
-
-
-# Generate county-level exposure table for each hazard
-exposure_tables = []
-
-for hazard, metric in HAZARDS.items():
-
-    exposure = create_county_exposure(
-        hazard,
-        metric,
-    )
-
-    exposure_tables.append(
-        exposure
-    )
-
-
-# ============================================================
-# 4. Construct composite multi-hazard exposure score
-# ============================================================
-
-# Outer-join all hazard layers so counties are retained even
-# when one or more hazard exposure values are unavailable
-multi_hazard = reduce(
-    lambda left, right: pd.merge(
-        left,
-        right,
-        on="GEOID",
-        how="outer",
+OUTCOME_ROLES = {
+    "positive_outage_observation_count": "primary_observation_metric",
+    "customer_outage_sample_sum": "secondary_sample_burden_metric",
+    "positive_observations_per_1000_covered_customer_years": (
+        "coverage_customer_normalization_sensitivity"
     ),
-    exposure_tables,
-)
+    "recorded_customer_outage_hours_per_covered_customer_year": (
+        "coverage_customer_normalization_sensitivity"
+    ),
+}
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-hazard_columns = [
-    column
-    for column in multi_hazard.columns
-    if column.endswith("_exposure")
-]
 
-# Convert each hazard exposure layer to a percentile rank
-# from 0 to 1 relative to counties with data for that hazard
-for column in hazard_columns:
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Validate complete-support and sensitivity MHTran "
+            "multi-hazard composites against EAGLE-I outcomes."
+        )
+    )
+    parser.add_argument("--data-dir", type=Path, default=Path("Data"))
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=Path("Data/model_output/data/hotspots"),
+    )
+    parser.add_argument(
+        "--county-file",
+        type=Path,
+        default=Path(
+            "Data/county_boundaries/cb_2018_us_county_500k.zip"
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("results/generated/stage3"),
+    )
+    parser.add_argument("--start-year", type=int, default=2018)
+    parser.add_argument("--end-year", type=int, default=2022)
+    parser.add_argument(
+        "--minimum-hazard-count",
+        action="append",
+        type=int,
+        default=[7],
+        help=(
+            "Add a lower-support composite sensitivity. "
+            "Default is 7. The complete-hazard primary is always run."
+        ),
+    )
+    parser.add_argument(
+        "--min-state-coverage",
+        type=float,
+        default=0.80,
+        help="Approved minimum state coverage default is 0.80.",
+    )
+    parser.add_argument(
+        "--min-dqi",
+        type=float,
+        default=70.0,
+        help="Approved minimum FEMA-region DQI default is 70.",
+    )
+    parser.add_argument("--permutations", type=int, default=999)
+    parser.add_argument("--seed", type=int, default=20240803)
+    parser.add_argument("--chunk-size", type=int, default=500_000)
+    parser.add_argument("--hotspot-fraction", type=float, default=0.05)
+    parser.add_argument(
+        "--run-gwr",
+        action="store_true",
+        help="Run exploratory GWR for the complete maximum composite.",
+    )
+    parser.add_argument(
+        "--gwr-outcome",
+        choices=PRIMARY_OUTCOMES,
+        default="positive_observations_per_1000_covered_customer_years",
+    )
+    return parser.parse_args()
 
-    multi_hazard[
-        f"{column}_norm"
-    ] = (
-        multi_hazard[column]
-        .rank(pct=True)
+
+def validate_year_support(start_year: int, end_year: int) -> list[int]:
+    years = list(range(start_year, end_year + 1))
+    unsupported = sorted(set(years) - OFFICIAL_QUALITY_YEARS)
+    if unsupported:
+        raise ValueError(
+            "quality-controlled validation is limited to official "
+            f"EAGLE-I coverage and DQI years 2018-2022, got {unsupported}"
+        )
+    return years
+
+
+def composite_counts(
+    hazard_count: int,
+    sensitivities: list[int] | None,
+) -> list[int]:
+    counts = {hazard_count}
+    for value in sensitivities or []:
+        if not 1 <= value <= hazard_count:
+            raise ValueError(
+                "minimum hazard count sensitivity is outside the valid range"
+            )
+        counts.add(value)
+    return sorted(counts, reverse=True)
+
+
+def queen_neighbors(spatial) -> dict[int, list[int]]:
+    index = spatial.sindex
+    neighbors = {}
+    for position, geometry in enumerate(spatial.geometry):
+        candidates = index.query(geometry, predicate="touches")
+        neighbors[position] = [
+            int(candidate)
+            for candidate in candidates
+            if int(candidate) != position
+        ]
+    return neighbors
+
+
+def residual_spatial_statistics(
+    counties,
+    validation: pd.DataFrame,
+    outcome_column: str,
+    permutations: int,
+    seed: int,
+) -> dict[str, float | int | str]:
+    spatial = counties.merge(
+        validation[["GEOID", "multi_hazard_score", outcome_column]],
+        on="GEOID",
+        how="inner",
+        validate="one_to_one",
+    ).dropna(
+        subset=["multi_hazard_score", outcome_column]
+    )
+    spatial = spatial.reset_index(drop=True)
+    if len(spatial) < 3:
+        raise ValueError("residual spatial test requires three counties")
+    predictor = spatial["multi_hazard_score"].to_numpy(dtype=float)
+    predictor_scale = predictor.std()
+    if predictor_scale == 0:
+        raise ValueError("residual spatial predictor must not be constant")
+    predictor = (predictor - predictor.mean()) / predictor_scale
+    response = np.log1p(
+        spatial[outcome_column].to_numpy(dtype=float)
+    )
+    design = np.column_stack([np.ones(len(spatial)), predictor])
+    coefficients = np.linalg.lstsq(
+        design,
+        response,
+        rcond=None,
+    )[0]
+    residuals = response - design @ coefficients
+    statistic, p_value = morans_i(
+        residuals,
+        queen_neighbors(spatial),
+        permutations=permutations,
+        seed=seed,
+    )
+    return {
+        "complete_county_count": len(spatial),
+        "response_transform": f"log1p({outcome_column})",
+        "global_intercept": float(coefficients[0]),
+        "global_standardized_exposure_coefficient": float(
+            coefficients[1]
+        ),
+        "residual_morans_i": statistic,
+        "residual_morans_permutation_p_value": p_value,
+        "permutation_count": permutations,
+        "random_seed": seed,
+        "spatial_weights": "queen_contiguity_binary",
+    }
+
+
+def run_exploratory_gwr(
+    counties,
+    composite: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    outcome_column: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    try:
+        from joblib import parallel_config
+        from mgwr.gwr import GWR
+        from mgwr.sel_bw import Sel_BW
+        from sklearn.preprocessing import StandardScaler
+    except ModuleNotFoundError as error:
+        raise ModuleNotFoundError(
+            "exploratory GWR requires the optional mgwr, joblib, "
+            "and scikit-learn requirements"
+        ) from error
+    validation = composite.merge(
+        outcomes,
+        on="GEOID",
+        how="inner",
+        validate="one_to_one",
+    )
+    spatial = counties.merge(
+        validation,
+        on="GEOID",
+        how="inner",
+        validate="one_to_one",
+    ).dropna(
+        subset=["multi_hazard_score", outcome_column]
+    )
+    spatial = spatial.to_crs("EPSG:5070").reset_index(drop=True)
+    centroids = spatial.geometry.centroid
+    coordinates = np.column_stack([centroids.x, centroids.y])
+    response = np.log1p(
+        spatial[[outcome_column]].to_numpy(dtype=float)
+    )
+    predictor = StandardScaler().fit_transform(
+        spatial[["multi_hazard_score"]]
+    )
+    selector = Sel_BW(coordinates, response, predictor)
+    with parallel_config(n_jobs=1):
+        bandwidth = selector.search(criterion="AICc")
+        results = GWR(
+            coordinates,
+            response,
+            predictor,
+            bandwidth,
+        ).fit()
+    local = pd.DataFrame(
+        {
+            "GEOID": spatial["GEOID"],
+            "local_intercept": results.params[:, 0],
+            "local_exposure_coefficient": results.params[:, 1],
+            "local_exposure_coefficient_se": results.bse[:, 1],
+            "local_r2": np.asarray(results.localR2).reshape(-1),
+        }
+    )
+    summary = pd.DataFrame(
+        [
+            {
+                "analysis_role": "exploratory_not_primary_inference",
+                "outcome": outcome_column,
+                "response_transform": f"log1p({outcome_column})",
+                "county_count": len(spatial),
+                "adaptive_bandwidth": float(bandwidth),
+                "aicc": float(results.aicc),
+                "global_r2": float(results.R2),
+                "adjusted_r2": float(results.adj_R2),
+                "local_coefficient_min": float(
+                    local["local_exposure_coefficient"].min()
+                ),
+                "local_coefficient_max": float(
+                    local["local_exposure_coefficient"].max()
+                ),
+            }
+        ]
+    )
+    return local, summary
+
+
+def main() -> None:
+    arguments = parse_arguments()
+    started_at = datetime.now(timezone.utc)
+    years = validate_year_support(
+        arguments.start_year,
+        arguments.end_year,
+    )
+    eagle_dir = arguments.data_dir / "eaglei_outages"
+    coverage_path = eagle_dir / "coverage_history.csv"
+    dqi_path = eagle_dir / "DQI.csv"
+    customers_path = eagle_dir / "MCC.csv"
+    supplemental_paths = [coverage_path, dqi_path, customers_path]
+    missing_supplements = [
+        path for path in supplemental_paths if not path.is_file()
+    ]
+    if missing_supplements:
+        raise FileNotFoundError(
+            f"EAGLE-I supplementary files missing: {missing_supplements}"
+        )
+
+    hazards = load_validation_hazards(arguments.model_dir)
+    hazard_names = list(hazards)
+    counts = composite_counts(
+        len(hazard_names),
+        arguments.minimum_hazard_count,
+    )
+    eagle_files = select_eaglei_files(
+        eagle_dir,
+        arguments.start_year,
+        arguments.end_year,
+    )
+    raw_outcomes = summarize_eaglei_files(
+        eagle_files,
+        chunksize=arguments.chunk_size,
+    )
+    controlled = attach_quality_controls(
+        raw_outcomes,
+        load_coverage_history(coverage_path),
+        load_dqi(dqi_path),
+        load_modeled_customers(customers_path),
+        min_state_coverage=arguments.min_state_coverage,
+        min_dqi=arguments.min_dqi,
+    )
+    outcomes = aggregate_quality_controlled_outcomes(
+        controlled,
+        required_years=years,
+    )
+    if outcomes.empty:
+        raise ValueError(
+            "no counties meet the declared coverage, DQI, and year support"
+        )
+
+    counties = load_counties(arguments.county_file)
+    exposure_tables = {
+        hazard_name: county_exposure(
+            counties,
+            arguments.model_dir,
+            hazard_name,
+            hazard,
+        )
+        for hazard_name, hazard in hazards.items()
+    }
+    composites = []
+    composite_lookup = {}
+    for exposure_summary, exposure_role in EXPOSURE_SUMMARY_ROLES.items():
+        for minimum_count in counts:
+            composite = build_composite_exposure(
+                exposure_tables,
+                minimum_hazard_count=minimum_count,
+                exposure_column=exposure_summary,
+            )
+            composite.insert(0, "minimum_hazard_count", minimum_count)
+            composite.insert(0, "exposure_role", exposure_role)
+            composite.insert(0, "exposure_summary", exposure_summary)
+            composite["is_primary_composite"] = (
+                exposure_summary == "max_exposure"
+                and minimum_count == len(hazard_names)
+            )
+            composites.append(composite)
+            composite_lookup[(exposure_summary, minimum_count)] = composite
+    composite_output = pd.concat(composites, ignore_index=True)
+
+    correlation_rows = []
+    hotspot_rows = []
+    residual_rows = []
+    for key, composite in composite_lookup.items():
+        exposure_summary, minimum_count = key
+        validation = composite.merge(
+            outcomes,
+            on="GEOID",
+            how="inner",
+            validate="one_to_one",
+        )
+        validation["STATEFP"] = validation["GEOID"].str[:2]
+        identity = {
+            "exposure_summary": exposure_summary,
+            "exposure_role": EXPOSURE_SUMMARY_ROLES[exposure_summary],
+            "minimum_hazard_count": minimum_count,
+            "is_primary_composite": (
+                exposure_summary == "max_exposure"
+                and minimum_count == len(hazard_names)
+            ),
+        }
+        for outcome_column in PRIMARY_OUTCOMES:
+            correlation_rows.append(
+                {
+                    **identity,
+                    "outcome": outcome_column,
+                    "outcome_role": OUTCOME_ROLES[outcome_column],
+                    **association_statistics(
+                        validation,
+                        "multi_hazard_score",
+                        outcome_column,
+                        "STATEFP",
+                        permutations=arguments.permutations,
+                        seed=arguments.seed,
+                    ),
+                }
+            )
+            hotspot_rows.append(
+                {
+                    **identity,
+                    "outcome": outcome_column,
+                    "outcome_role": OUTCOME_ROLES[outcome_column],
+                    "hotspot_fraction": arguments.hotspot_fraction,
+                    **hotspot_comparison(
+                        validation,
+                        "multi_hazard_score",
+                        outcome_column,
+                        fraction=arguments.hotspot_fraction,
+                    ),
+                }
+            )
+            residual_rows.append(
+                {
+                    **identity,
+                    "outcome": outcome_column,
+                    "outcome_role": OUTCOME_ROLES[outcome_column],
+                    **residual_spatial_statistics(
+                        counties,
+                        validation,
+                        outcome_column,
+                        permutations=arguments.permutations,
+                        seed=arguments.seed,
+                    ),
+                }
+            )
+
+    correlations = pd.DataFrame(correlation_rows)
+    correlations["ordinary_p_value_bh"] = benjamini_hochberg(
+        correlations["ordinary_p_value"]
+    )
+    correlations[
+        "state_blocked_permutation_p_value_bh"
+    ] = benjamini_hochberg(
+        correlations["state_blocked_permutation_p_value"]
+    )
+    hotspots = pd.DataFrame(hotspot_rows)
+    hotspots["hypergeometric_p_value_bh"] = benjamini_hochberg(
+        hotspots["hypergeometric_p_value"]
+    )
+    residuals = pd.DataFrame(residual_rows)
+    residuals[
+        "residual_morans_permutation_p_value_bh"
+    ] = benjamini_hochberg(
+        residuals["residual_morans_permutation_p_value"]
     )
 
-norm_columns = [
-    column
-    for column in multi_hazard.columns
-    if column.endswith("_norm")
-]
-
-# Calculate the composite score as the mean percentile rank
-# across hazards available for each county.
-# Missing hazard values remain NaN and are skipped by mean().
-multi_hazard["multi_hazard_score"] = (
-    multi_hazard[norm_columns]
-    .mean(axis=1)
-)
-
-# Record the number of hazard layers contributing to each score
-multi_hazard["hazard_count"] = (
-    multi_hazard[norm_columns]
-    .notna()
-    .sum(axis=1)
-)
-
-
-# ============================================================
-# 5. Load and calculate EAGLE-I outage frequency
-# ============================================================
-
-eagle_files = sorted(
-    EAGLE_DIR.glob(
-        "eaglei_outages_*.csv"
+    arguments.output_dir.mkdir(parents=True, exist_ok=True)
+    outcomes_path = arguments.output_dir / "county_outcomes.csv"
+    support_path = arguments.output_dir / "county_exposure_support.csv"
+    composite_path = arguments.output_dir / "county_composites.csv"
+    correlation_path = arguments.output_dir / "correlations.csv"
+    hotspot_path = arguments.output_dir / "hotspots.csv"
+    residual_path = (
+        arguments.output_dir / "residual_spatial_autocorrelation.csv"
     )
-)
-
-if not eagle_files:
-    raise FileNotFoundError(
-        f"No EAGLE-I files found in {EAGLE_DIR}"
+    manifest_path = arguments.output_dir / "run_manifest.json"
+    outputs = [
+        outcomes_path,
+        support_path,
+        composite_path,
+        correlation_path,
+        hotspot_path,
+        residual_path,
+    ]
+    atomic_write_csv(outcomes, outcomes_path)
+    atomic_write_csv(
+        pd.concat(exposure_tables.values(), ignore_index=True),
+        support_path,
     )
+    atomic_write_csv(composite_output, composite_path)
+    atomic_write_csv(correlations, correlation_path)
+    atomic_write_csv(hotspots, hotspot_path)
+    atomic_write_csv(residuals, residual_path)
 
-eagle_list = []
+    if arguments.run_gwr:
+        primary = composite_lookup[
+            ("max_exposure", len(hazard_names))
+        ]
+        local_gwr, gwr_summary = run_exploratory_gwr(
+            counties,
+            primary,
+            outcomes,
+            arguments.gwr_outcome,
+        )
+        local_gwr_path = arguments.output_dir / "gwr_local_results.csv"
+        gwr_summary_path = arguments.output_dir / "gwr_summary.csv"
+        atomic_write_csv(local_gwr, local_gwr_path)
+        atomic_write_csv(gwr_summary, gwr_summary_path)
+        outputs.extend([local_gwr_path, gwr_summary_path])
 
-for file in eagle_files:
-
-    year = int(
-        file.stem.split("_")[-1]
-    )
-
-    # EAGLE-I changed outage-value column beginning in 2024
-    outage_col = (
-        "sum"
-        if year <= 2023
-        else "customers_out"
-    )
-
-    df = pd.read_csv(
-        file,
-        usecols=[
-            "fips_code",
-            outage_col,
-        ],
-        dtype={
-            "fips_code": "string"
+    artifact_paths = [
+        validation_artifact_path(arguments.model_dir, hazard)
+        for hazard in hazards.values()
+    ]
+    configuration = {
+        "start_year": arguments.start_year,
+        "end_year": arguments.end_year,
+        "hazard_count": len(hazard_names),
+        "minimum_hazard_counts": counts,
+        "primary_composite": {
+            "exposure_summary": "max_exposure",
+            "minimum_hazard_count": len(hazard_names),
         },
+        "mean_exposure_role": "declared_sensitivity",
+        "lower_hazard_count_role": "declared_sensitivity",
+        "min_state_coverage": arguments.min_state_coverage,
+        "min_dqi": arguments.min_dqi,
+        "permutations": arguments.permutations,
+        "seed": arguments.seed,
+        "hotspot_fraction": arguments.hotspot_fraction,
+        "numeric_tie_absolute_tolerance": NUMERIC_TIE_ATOL,
+        "numeric_tie_relative_tolerance": NUMERIC_TIE_RTOL,
+        "residual_moran_permutation_tie_rule": (
+            "absolute_statistic_inclusive_with_declared_numeric_tolerance"
+        ),
+        "exposure_summary_roles": dict(EXPOSURE_SUMMARY_ROLES),
+        "run_gwr": arguments.run_gwr,
+        "gwr_role": "exploratory_not_primary_inference",
+        "gwr_outcome": arguments.gwr_outcome,
+        "missing_eaglei_row_rule": "unavailable_not_zero",
+        "modeled_customer_denominator": "MCC_2022_static_sensitivity",
+        "missing_modeled_customer_rule": (
+            "retain_primary_set_normalized_sensitivities_missing"
+        ),
+    }
+    coverage_summary = {
+        "positive_county_year_rows": int(len(raw_outcomes)),
+        "quality_eligible_county_year_rows": int(
+            controlled["quality_eligible"].sum()
+        ),
+        "customer_normalization_eligible_county_year_rows": int(
+            controlled["customer_normalization_eligible"].sum()
+        ),
+        "complete_primary_outcome_counties": int(len(outcomes)),
+        "complete_all_hazard_max_counties": int(
+            composite_lookup[
+                ("max_exposure", len(hazard_names))
+            ]["composite_eligible"].sum()
+        ),
+    }
+    exclusions = {
+        "quality_unavailable_or_ineligible_county_year_rows": int(
+            (~controlled["quality_eligible"]).sum()
+        ),
+        "quality_eligible_rows_without_customer_denominator": int(
+            (
+                controlled["quality_eligible"]
+                & ~controlled["customer_normalization_eligible"]
+            ).sum()
+        ),
+        "counties_without_complete_outcome_year_support": int(
+            controlled["GEOID"].nunique() - len(outcomes)
+        ),
+        "counties_without_all_hazard_exposure": int(
+            (
+                ~composite_lookup[
+                    ("max_exposure", len(hazard_names))
+                ]["composite_eligible"]
+            ).sum()
+        ),
+    }
+    manifest = run_manifest(
+        stage="stage3_integrated_multi_hazard",
+        configuration=configuration,
+        inputs=[
+            arguments.model_dir / CONTRACT_FILENAME,
+            arguments.county_file,
+            *eagle_files,
+            *supplemental_paths,
+            *artifact_paths,
+        ],
+        outputs=outputs,
+        contract_identity=contract_identity(arguments.model_dir),
+        consumer_state=repository_source_state(
+            PROJECT_ROOT,
+            "MHTran-validation",
+        ),
+        started_at=started_at,
+        coverage_summary=coverage_summary,
+        exclusions=exclusions,
     )
-
-    df[outage_col] = pd.to_numeric(
-        df[outage_col],
-        errors="coerce",
-    ).fillna(0)
-
-    # Retain only observations with positive recorded outages
-    df = df[
-        df[outage_col] > 0
-    ].copy()
-
-    eagle_list.append(df)
-
-eagle = pd.concat(
-    eagle_list,
-    ignore_index=True,
-)
-
-eagle["GEOID"] = (
-    eagle["fips_code"]
-    .astype("string")
-    .str.zfill(5)
-)
-
-# Count positive EAGLE-I observations in each county
-outage_frequency = (
-    eagle
-    .groupby("GEOID")
-    .size()
-    .reset_index(
-        name="outage_frequency"
-    )
-)
-
-outage_frequency["GEOID"] = (
-    outage_frequency["GEOID"]
-    .astype(str)
-    .str.zfill(5)
-)
+    atomic_write_json(manifest, manifest_path)
+    print(f"Stage 3 results written to {arguments.output_dir}")
 
 
-# ============================================================
-# 6. Merge composite exposure with outage frequency
-# ============================================================
-
-final_validation = multi_hazard.merge(
-    outage_frequency,
-    on="GEOID",
-    how="left",
-)
-
-# Counties with modeled exposure but no positive EAGLE-I
-# observations are assigned an outage frequency of zero
-final_validation["outage_frequency"] = (
-    final_validation[
-        "outage_frequency"
-    ]
-    .fillna(0)
-)
-
-# ============================================================
-# 7. National Spearman rank correlation
-# ============================================================
-
-rho, p_value = spearmanr(
-    final_validation[
-        "multi_hazard_score"
-    ],
-    final_validation[
-        "outage_frequency"
-    ],
-    nan_policy="omit",
-)
-
-valid_spearman = final_validation[
-    [
-        "multi_hazard_score",
-        "outage_frequency",
-    ]
-].dropna()
-
-print("\nSPEARMAN CORRELATION RESULTS")
-print(f"Spearman rho = {rho:.3f}")
-print(f"p-value = {p_value:.3e}")
-print(f"N = {len(valid_spearman)}")
-
-
-# ============================================================
-# 8. Top-5% hotspot overlap
-# ============================================================
-
-# Define the top 5% of validation counties as hotspots
-top_5_percent = int(
-    len(final_validation) * 0.05
-)
-
-# Modeled hotspots: counties with highest composite exposure
-model_hotspots = set(
-    final_validation
-    .nlargest(
-        top_5_percent,
-        "multi_hazard_score",
-    )["GEOID"]
-)
-
-# Observed hotspots: counties with highest outage frequency
-observed_hotspots = set(
-    final_validation
-    .nlargest(
-        top_5_percent,
-        "outage_frequency",
-    )["GEOID"]
-)
-
-overlap = (
-    model_hotspots
-    & observed_hotspots
-)
-
-print("\nHOTSPOT OVERLAP RESULTS")
-print(
-    "Counties in each hotspot set:",
-    top_5_percent,
-)
-print(
-    "Overlap counties:",
-    len(overlap),
-)
-print(
-    f"Percentage hotspot overlap: "
-    f"{100 * len(overlap) / len(model_hotspots):.1f}%"
-)
-
-
-# ============================================================
-# 9. Prepare variables for GWR
-# ============================================================
-
-# Attach county geometry to the validation dataset
-gwr_data = counties.merge(
-    final_validation,
-    on="GEOID",
-    how="inner",
-).copy()
-
-# Retain counties with valid composite exposure and outage data
-gwr_data = gwr_data.dropna(
-    subset=[
-        "multi_hazard_score",
-        "outage_frequency",
-    ]
-)
-
-# Log-transform outage frequency to reduce right-skewness
-# and the influence of counties with extremely high counts
-gwr_data["log_outage"] = np.log1p(
-    gwr_data["outage_frequency"]
-)
-
-# Project counties to a projected CRS suitable for U.S.
-# distance-based spatial analysis
-gwr_data = gwr_data.to_crs(
-    "EPSG:5070"
-)
-
-# Represent each county by its polygon centroid
-centroids = (
-    gwr_data.geometry.centroid
-)
-
-coords = np.column_stack(
-    [
-        centroids.x,
-        centroids.y,
-    ]
-)
-
-# Dependent variable: log-transformed outage frequency
-y = gwr_data[
-    ["log_outage"]
-].values
-
-# Independent variable: standardized composite exposure score
-X = StandardScaler().fit_transform(
-    gwr_data[
-        ["multi_hazard_score"]
-    ]
-)
-
-
-# ============================================================
-# 10. Fit Geographically Weighted Regression
-# ============================================================
-
-# Select an adaptive bandwidth using AICc
-selector = Sel_BW(
-    coords,
-    y,
-    X,
-)
-
-# Restrict parallel processing for reproducibility and
-# compatibility across execution environments
-with parallel_config(n_jobs=1):
-
-    bw = selector.search(
-        criterion="AICc"
-    )
-
-print(
-    "\nSelected GWR bandwidth:",
-    bw,
-)
-
-# Fit GWR using the selected adaptive bandwidth.
-# mgwr automatically includes the intercept.
-gwr_model = GWR(
-    coords,
-    y,
-    X,
-    bw,
-)
-
-with parallel_config(n_jobs=1):
-
-    gwr_results = (
-        gwr_model.fit()
-    )
-
-
-# ============================================================
-# 11. Extract spatial GWR results
-# ============================================================
-
-# Local coefficient for standardized multi-hazard exposure
-# Column 0 is the intercept; column 1 is exposure
-gwr_data["local_coefficient"] = (
-    gwr_results.params[:, 1]
-)
-
-# Local model explanatory power
-gwr_data["local_R2"] = (
-    gwr_results.localR2
-)
-
-# Standard error of each local exposure coefficient
-gwr_data["coefficient_SE"] = (
-    gwr_results.bse[:, 1]
-)
-
-print("\nGWR RESULTS")
-print(
-    gwr_results.summary()
-)
-
-print(
-    "Local coefficient range:",
-    f"{gwr_data['local_coefficient'].min():.3f}",
-    "to",
-    f"{gwr_data['local_coefficient'].max():.3f}",
-)
+if __name__ == "__main__":
+    main()

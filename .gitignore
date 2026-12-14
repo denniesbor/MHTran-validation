@@ -1,6 +1,9 @@
 # Raw/local data
 Data/
 
+# Generated validation evidence
+results/generated/
+
 # Python cache
 __pycache__/
 *.pyc
